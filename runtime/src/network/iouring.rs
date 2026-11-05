@@ -86,7 +86,7 @@ impl Default for Config {
             read_write_timeout: iouring_config.max_request_timeout,
             iouring_config,
             read_buffer_size: DEFAULT_READ_BUFFER_SIZE,
-            thread_stack_size: utils::thread::system_thread_stack_size(),
+            thread_stack_size: utils::thread::DEFAULT_STACK_SIZE,
         }
     }
 }
@@ -580,7 +580,6 @@ mod tests {
             tests,
         },
         telemetry::metrics::{Register, Registry},
-        thread,
     };
     use commonware_macros::{select, test_group};
     use std::{
@@ -604,11 +603,8 @@ mod tests {
     }
 
     #[test]
-    fn test_default_thread_stack_size_uses_system_default() {
-        assert_eq!(
-            Config::default().thread_stack_size,
-            thread::system_thread_stack_size()
-        );
+    fn test_default_thread_stack_size_is_platform_independent() {
+        assert_eq!(Config::default().thread_stack_size, 2 * 1024 * 1024);
     }
 
     #[tokio::test]

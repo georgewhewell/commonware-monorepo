@@ -457,7 +457,7 @@ mod tests {
             Config {
                 storage_directory: storage_directory.clone(),
                 iouring_config: Default::default(),
-                thread_stack_size: thread::system_thread_stack_size(),
+                thread_stack_size: thread::DEFAULT_STACK_SIZE,
             },
             &mut registry.sub_registry("storage"),
             pool,
@@ -850,7 +850,7 @@ mod tests {
             Config {
                 storage_directory: storage_root.clone(),
                 iouring_config: Default::default(),
-                thread_stack_size: utils::thread::system_thread_stack_size(),
+                thread_stack_size: utils::thread::DEFAULT_STACK_SIZE,
             },
             &mut registry.sub_registry("storage"),
             pool,
@@ -885,7 +885,7 @@ mod tests {
             Config {
                 storage_directory: storage_directory.clone(),
                 iouring_config: Default::default(),
-                thread_stack_size: utils::thread::system_thread_stack_size(),
+                thread_stack_size: utils::thread::DEFAULT_STACK_SIZE,
             },
             &mut registry.sub_registry("storage"),
             pool,

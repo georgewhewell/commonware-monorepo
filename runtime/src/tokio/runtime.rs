@@ -152,10 +152,9 @@ pub struct Config {
 
     /// Stack size to use for runtime-owned threads.
     ///
-    /// Defaults to the system stack size when the current platform exposes it,
-    /// and otherwise falls back to Rust's default spawned-thread stack size.
-    ///
-    /// See [utils::thread::system_thread_stack_size].
+    /// Defaults to 2 MiB on every platform, matching Rust's spawned threads.
+    /// The libc pthread default can be too small for Rust async tasks (128 KiB on musl).
+    /// Use [`Config::with_thread_stack_size`] to override this explicit default.
     thread_stack_size: usize,
 
     /// Whether or not to catch panics.
@@ -188,7 +187,7 @@ impl Config {
             worker_threads: 2,
             global_queue_interval: None,
             max_blocking_threads: 512,
-            thread_stack_size: utils::thread::system_thread_stack_size(),
+            thread_stack_size: utils::thread::DEFAULT_STACK_SIZE,
             catch_panics: false,
             storage_directory,
             maximum_buffer_size: 2 * 1024 * 1024, // 2 MB
@@ -848,14 +847,11 @@ impl crate::BufferPooler for Context {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Metrics, Resolver, Runner as _,
-    };
+    use crate::{Metrics, Resolver, Runner as _};
     use std::{
         self,
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
     };
-    use tracing::Level;
 
     #[test]
     fn test_worker_threads_updates_default_buffer_pool_parallelism() {
@@ -878,12 +874,9 @@ mod tests {
     }
 
     #[test]
-    fn test_default_thread_stack_size_uses_system_default() {
+    fn test_default_thread_stack_size_is_platform_independent() {
         let cfg = Config::new();
-        assert_eq!(
-            cfg.thread_stack_size(),
-            utils::thread::system_thread_stack_size()
-        );
+        assert_eq!(cfg.thread_stack_size(), 2 * 1024 * 1024);
     }
 
     #[test]
