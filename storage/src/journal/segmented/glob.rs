@@ -207,6 +207,11 @@ impl<E: BufferPooler + Storage + Metrics, V: CodecShared> Glob<E, V> {
         self.manager.sync(sections).await
     }
 
+    /// Returns true if every write accepted for `section` is durable.
+    pub fn is_synced(&self, section: u64) -> bool {
+        self.manager.is_synced(section)
+    }
+
     /// Start syncing the given `sections` to disk.
     pub async fn start_sync(
         &mut self,

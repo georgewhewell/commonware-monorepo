@@ -480,6 +480,11 @@ impl<E: BufferPooler + Storage + Metrics, I: Record + Send + Sync, V: CodecShare
             .map(|_| ())
     }
 
+    /// Returns true if every write accepted for `section` is durable in both journals.
+    pub fn is_synced(&self, section: u64) -> bool {
+        self.index.is_synced(section) && self.values.is_synced(section)
+    }
+
     /// Start syncing both journals for the given `sections`.
     ///
     /// The returned handle completes once both journals' syncs complete, failing with the first

@@ -232,6 +232,7 @@ mod tests {
         telemetry::metrics::has_metric_value,
     };
     use commonware_utils::{NZU16, NZU64, NZUsize, sequence::FixedBytes};
+    use futures::FutureExt as _;
     use rand::RngExt as _;
     use std::{
         collections::BTreeMap,
@@ -817,6 +818,124 @@ mod tests {
 
             let err = first.await.expect_err("first sync handle should fail");
             assert!(matches!(err, RError::Io(_)));
+        });
+    }
+
+    #[test_traced]
+    fn test_failed_section_is_returned_by_later_start_sync_handles() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let pending = PendingSyncs::default();
+            let context = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let cfg = test_config(&context, NZU64!(1));
+            let mut archive =
+                Archive::<_, _, FixedBytes<64>, i32>::init(context.child("storage"), cfg)
+                    .await
+                    .expect("Failed to initialize archive");
+
+            // Fail section 1's sync and never write to it again.
+            let first = archive
+                .put_start_sync(1, test_key("aaa"), 10)
+                .await
+                .expect("Failed to start sync");
+            fail_pending_syncs(&pending);
+            drop(first);
+
+            let second = archive
+                .put_start_sync(2, test_key("bbb"), 20)
+                .await
+                .expect("Failed to start sync");
+            release_pending_syncs(&pending);
+            let err = second
+                .await
+                .expect_err("a later handle must report the failed section");
+            assert!(matches!(err, RError::Io(_)));
+        });
+    }
+
+    #[test_traced]
+    fn test_start_sync_keeps_in_flight_sections() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let pending = PendingSyncs::default();
+            let context = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let cfg = test_config(&context, NZU64!(1));
+            let mut archive =
+                Archive::<_, _, FixedBytes<64>, i32>::init(context.child("storage"), cfg)
+                    .await
+                    .expect("Failed to initialize archive");
+
+            let first = archive
+                .put_start_sync(1, test_key("aaa"), 10)
+                .await
+                .expect("Failed to start sync");
+            let _second = archive
+                .put_start_sync(2, test_key("bbb"), 20)
+                .await
+                .expect("Failed to start sync");
+            assert_eq!(pending.lock().len(), 4);
+
+            // Section 1 completes; section 2 stays in flight.
+            release_next_pending_syncs(&pending, 2);
+            first.await.expect("first sync handle should complete");
+
+            // A request without new writes drops section 1 and must still observe section 2.
+            let mut third = archive.start_sync().await.expect("Failed to start sync");
+            assert!(
+                (&mut third).now_or_never().is_none(),
+                "the handle must wait for the in-flight section"
+            );
+            release_pending_syncs(&pending);
+            third.await.expect("third sync handle should complete");
+
+            // Index syncs per call: {1}, {1, 2}, {2}.
+            assert!(has_metric_value(
+                &context.inner.encode(),
+                "oversized_index_synced_total",
+                4
+            ));
+        });
+    }
+
+    #[test_traced]
+    fn test_start_sync_skips_synced_sections() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = test_config(&context, NZU64!(1));
+            let mut archive =
+                Archive::<_, _, FixedBytes<64>, i32>::init(context.child("storage"), cfg)
+                    .await
+                    .expect("Failed to initialize archive");
+
+            // Every put opens a new section. Once a section's sync completes, later requests
+            // must not sync it again, so each request syncs only its own section.
+            const SECTIONS: u64 = 100;
+            for index in 0..SECTIONS {
+                archive
+                    .put_start_sync(index, test_key(&format!("key-{index}")), 10)
+                    .await
+                    .expect("Failed to start sync")
+                    .await
+                    .expect("sync handle should complete");
+            }
+
+            let buffer = context.encode();
+            assert!(has_metric_value(
+                &buffer,
+                "oversized_index_synced_total",
+                SECTIONS
+            ));
+            assert!(has_metric_value(
+                &buffer,
+                "oversized_values_synced_total",
+                SECTIONS
+            ));
         });
     }
 

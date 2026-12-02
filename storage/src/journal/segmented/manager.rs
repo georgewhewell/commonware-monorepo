@@ -40,6 +40,10 @@ pub trait SectionBuffer: Send + Sync {
     /// Wait for any started sync to complete without starting a new sync.
     fn wait_for_sync(&mut self) -> impl Future<Output = Result<(), RError>> + Send;
 
+    /// Whether every write accepted by this buffer is durable, without waiting. False while a
+    /// started sync is in flight or after it failed.
+    fn is_synced(&self) -> bool;
+
     /// Resize the logical size of the buffer.
     fn resize(&mut self, len: u64) -> impl Future<Output = Result<(), RError>> + Send;
 }
@@ -47,6 +51,10 @@ pub trait SectionBuffer: Send + Sync {
 impl<B: Blob> SectionBuffer for Writer<B> {
     fn size(&self) -> u64 {
         Self::size(self)
+    }
+
+    fn is_synced(&self) -> bool {
+        Self::is_synced(self)
     }
 
     async fn sync(&mut self) -> Result<(), RError> {
@@ -69,6 +77,10 @@ impl<B: Blob> SectionBuffer for Writer<B> {
 impl<B: Blob> SectionBuffer for Write<B> {
     fn size(&self) -> u64 {
         Self::size(self)
+    }
+
+    fn is_synced(&self) -> bool {
+        Self::is_synced(self)
     }
 
     async fn sync(&mut self) -> Result<(), RError> {
@@ -267,15 +279,28 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         Ok(self.blobs.get_mut(&section).unwrap())
     }
 
+    /// Returns true if every write accepted for `section` is durable (see
+    /// [SectionBuffer::is_synced]). A section without a blob has nothing to sync.
+    pub fn is_synced(&self, section: u64) -> bool {
+        self.blobs
+            .get(&section)
+            .is_none_or(SectionBuffer::is_synced)
+    }
+
     /// Sync the given `sections` to storage.
     pub async fn sync(&mut self, sections: impl crate::Sections) -> Result<(), Error> {
         let sections = sections.sections().collect::<BTreeSet<_>>();
         for &section in &sections {
             self.prune_guard(section)?;
         }
+        let (Some(&first), Some(&last)) = (sections.first(), sections.last()) else {
+            return Ok(());
+        };
+
+        // Visit only blobs between the first and last selected section, not every blob.
         let futures: Vec<_> = self
             .blobs
-            .iter_mut()
+            .range_mut(first..=last)
             .filter(|(section, _)| sections.contains(section))
             .map(|(_, blob)| blob.sync())
             .collect();
@@ -303,9 +328,14 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         for &section in &sections {
             self.prune_guard(section)?;
         }
+        let (Some(&first), Some(&last)) = (sections.first(), sections.last()) else {
+            return Ok(Handle::ready(Ok(())));
+        };
+
+        // Visit only blobs between the first and last selected section, not every blob.
         let futures: Vec<_> = self
             .blobs
-            .iter_mut()
+            .range_mut(first..=last)
             .filter(|(section, _)| sections.contains(section))
             .map(|(_, blob)| blob.start_sync())
             .collect();
@@ -587,6 +617,13 @@ mod tests {
 
         async fn resize(&mut self, _len: u64) -> Result<(), RError> {
             Ok(())
+        }
+
+        fn is_synced(&self) -> bool {
+            // `peek` only sees a completion someone has polled; enough for these tests.
+            self.syncing
+                .as_ref()
+                .is_none_or(|syncing| matches!(syncing.peek(), Some(Ok(()))))
         }
     }
 

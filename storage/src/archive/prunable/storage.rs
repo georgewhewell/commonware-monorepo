@@ -114,14 +114,16 @@ pub struct Archive<T: Translator, E: BufferPooler + Storage + Metrics, K: Array,
     pending: BTreeSet<u64>,
 
     /// Sections included in a sync request by [crate::archive::Archive::start_sync], retained
-    /// until a full sync completes.
+    /// until a full sync completes or their writes are known to be durable.
     ///
     /// Retention is load-bearing: a [crate::archive::Archive::start_sync] handle must cover
     /// every previously accepted write, even when the call itself wrote nothing (e.g. a
     /// duplicate put). Re-requesting these sections makes their buffers return the in-flight
-    /// sync's handle (a completed sync resolves immediately; no new I/O is issued). Pruned
-    /// sections must be removed from this set, or a later request would trip the journal's
-    /// prune guard.
+    /// sync's handle (no new I/O is issued). A section leaves this set once its sync has
+    /// completed successfully, so the set holds only sections whose sync is in flight or has
+    /// failed, not the archive's history. A failed section stays listed until a later sync of it
+    /// succeeds, so every subsequent handle reports the failure. Pruned sections must be removed
+    /// from this set, or a later request would trip the journal's prune guard.
     requested: BTreeSet<u64>,
 
     /// Oldest allowed section to read from. Updated when `prune` is called.
@@ -494,7 +496,10 @@ impl<T: Translator, E: BufferPooler + Storage + Metrics, K: Array, V: CodecShare
 
         // Move sections into `requested` rather than dropping them: section buffers reuse
         // in-flight syncs, so re-requesting a section makes this handle observe outstanding work
-        // without issuing a new sync.
+        // without issuing a new sync. Sections whose writes are already durable need no
+        // observing.
+        self.requested
+            .retain(|&section| !self.oversized.is_synced(section));
         self.requested.append(&mut self.pending);
         Ok(self.oversized.start_sync(&self.requested).await?)
     }

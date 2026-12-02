@@ -252,6 +252,12 @@ impl<B: Blob> Write<B> {
         self.sync_state.wait_for_pending().await
     }
 
+    /// Whether every byte accepted by this writer is durable: nothing is buffered and any started
+    /// sync has completed successfully.
+    pub fn is_synced(&self) -> bool {
+        self.buffer.is_empty() && self.sync_state.is_synced()
+    }
+
     /// Write bytes to the underlying blob and make them durable.
     ///
     /// Uses [`Blob::write_at_sync`] when there are no earlier unsynced mutations. Otherwise, writes

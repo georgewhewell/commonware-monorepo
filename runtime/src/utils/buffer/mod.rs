@@ -28,6 +28,11 @@ impl Completion {
     async fn wait(&self) -> Result<(), crate::Error> {
         self.0.clone().await
     }
+
+    /// Whether the sync has already completed successfully, without waiting for it.
+    fn succeeded(&self) -> bool {
+        matches!(self.0.clone().now_or_never(), Some(Ok(())))
+    }
 }
 
 impl From<crate::Handle<()>> for Completion {
@@ -57,6 +62,16 @@ enum SyncState {
 }
 
 impl SyncState {
+    /// Whether every mutation is durable: none is unsynced, and a started sync has completed
+    /// successfully.
+    fn is_synced(&self) -> bool {
+        match self {
+            Self::Clean => true,
+            Self::Dirty => false,
+            Self::Pending(pending) => pending.succeeded(),
+        }
+    }
+
     /// Mark a new unsynced mutation.
     fn mark_dirty(&mut self) {
         assert!(

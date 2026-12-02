@@ -696,7 +696,9 @@ impl<B: Blob> Writer<B> {
             );
         }
 
-        if !include_partial_page {
+        if !include_partial_page
+            || !Self::flush_writes(buffer.len(), logical_page_size, old_crc_record)
+        {
             return (write_buffer, None);
         }
 
@@ -704,17 +706,6 @@ impl<B: Blob> Writer<B> {
         if partial_page.is_empty() {
             // No partial page data to write.
             return (write_buffer, None);
-        }
-
-        // If there are no full pages and the partial page length matches what was already
-        // written, there's nothing new to write.
-        if pages_to_write == 0
-            && let Some(old_crc) = old_crc_record
-        {
-            let (old_len, _) = old_crc.get_crc();
-            if partial_page.len() == old_len as usize {
-                return (write_buffer, None);
-            }
         }
         let partial_len = partial_page.len();
         let crc = Crc32::checksum(partial_page);
@@ -968,6 +959,35 @@ impl<B: Blob> Writer<B> {
     /// Wait for any started sync to complete without starting a new sync.
     pub async fn wait_for_sync(&mut self) -> Result<(), Error> {
         self.sync_state.wait_for_pending().await
+    }
+
+    /// Whether every byte accepted by this writer is durable: a flush would write nothing and any
+    /// started sync has completed successfully.
+    pub fn is_synced(&self) -> bool {
+        !self.has_unwritten() && self.sync_state.is_synced()
+    }
+
+    /// Whether a flush that includes the partial page would write anything.
+    fn has_unwritten(&self) -> bool {
+        Self::flush_writes(
+            self.buffer.len(),
+            self.cache_ref.page_size() as usize,
+            self.partial_page_state.as_ref(),
+        )
+    }
+
+    /// Whether flushing `buffered` logical bytes, including the partial page, writes anything:
+    /// any full page does, and so does a partial page whose length differs from the partial page
+    /// already written under `old_crc_record`.
+    fn flush_writes(
+        buffered: usize,
+        logical_page_size: usize,
+        old_crc_record: Option<&Checksum>,
+    ) -> bool {
+        if buffered >= logical_page_size {
+            return true;
+        }
+        buffered > 0 && old_crc_record.is_none_or(|crc| crc.get_crc().0 as usize != buffered)
     }
 
     /// Resize the blob to the provided logical `size`.
