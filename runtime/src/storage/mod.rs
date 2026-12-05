@@ -35,6 +35,9 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
                 );
                 Ok(())
             } else if #[cfg(unix)] {
+                if !dir.try_exists()? {
+                    return Ok(());
+                }
                 // SAFETY: `sync` takes no arguments and cannot fail.
                 unsafe { libc::sync() };
                 tracing::debug!(
