@@ -7,7 +7,8 @@ use crate::storage::iouring::{Config as IoUringConfig, Storage as IoUringStorage
 #[cfg(not(feature = "iouring-storage"))]
 use crate::storage::tokio::{Config as TokioStorageConfig, Storage as TokioStorage};
 use crate::{
-    BufferPool, BufferPoolConfig, Clock, Error, Execution, Handle, METRICS_PREFIX, Name, SinkOf,
+    BufferPool, BufferPoolConfig, Clock, Durability, Error, Execution, Handle, METRICS_PREFIX, Name,
+    SinkOf,
     Spawner as _, StreamOf, Supervisor as _, child_label,
     network::metered::Network as MeteredNetwork,
     prefixed_name,
@@ -168,6 +169,13 @@ pub struct Config {
     /// Tokio sets the default value to 2MB.
     maximum_buffer_size: usize,
 
+    /// What a completed storage sync survives.
+    ///
+    /// Defaults to [Durability::Power]. [Durability::Crash] skips every file and directory
+    /// flush, including the one at startup: storage then survives a crash of this process but
+    /// may roll back on an operating-system crash or power loss.
+    storage_durability: Durability,
+
     /// Network configuration.
     network_cfg: NetworkConfig,
 
@@ -191,6 +199,7 @@ impl Config {
             catch_panics: false,
             storage_directory,
             maximum_buffer_size: 2 * 1024 * 1024, // 2 MB
+            storage_durability: Durability::Power,
             network_cfg: NetworkConfig::default(),
             network_buffer_pool_cfg: None,
             storage_buffer_pool_cfg: None,
@@ -254,6 +263,11 @@ impl Config {
         self
     }
     /// See [Config]
+    pub const fn with_storage_durability(mut self, durability: Durability) -> Self {
+        self.storage_durability = durability;
+        self
+    }
+    /// See [Config]
     pub fn with_network_buffer_pool_config(mut self, cfg: BufferPoolConfig) -> Self {
         self.network_buffer_pool_cfg = Some(cfg);
         self
@@ -308,6 +322,10 @@ impl Config {
     /// See [Config]
     pub const fn maximum_buffer_size(&self) -> usize {
         self.maximum_buffer_size
+    }
+    /// See [Config]
+    pub const fn storage_durability(&self) -> Durability {
+        self.storage_durability
     }
 
     /// Returns the network buffer pool config, deriving pool parallelism from
@@ -408,7 +426,9 @@ impl crate::Runner for Runner {
 
         // Make any storage a prior process left in the page cache crash-durable before we open it,
         // so the data read during init is durable.
-        if let Err(e) = crate::storage::sync(&self.cfg.storage_directory) {
+        if let Err(e) =
+            crate::storage::sync(self.cfg.storage_durability, &self.cfg.storage_directory)
+        {
             panic!(
                 "failed to sync storage filesystem at startup ({}): {e}",
                 self.cfg.storage_directory.display()
@@ -425,6 +445,7 @@ impl crate::Runner for Runner {
                             storage_directory: self.cfg.storage_directory.clone(),
                             iouring_config: Default::default(),
                             thread_stack_size: self.cfg.thread_stack_size,
+                            durability: self.cfg.storage_durability,
                         },
                         &mut iouring_registry,
                         storage_buffer_pool.clone(),
@@ -437,7 +458,8 @@ impl crate::Runner for Runner {
                         TokioStorageConfig::new(
                             self.cfg.storage_directory.clone(),
                             self.cfg.maximum_buffer_size,
-                        ),
+                        )
+                        .with_durability(self.cfg.storage_durability),
                         storage_buffer_pool.clone(),
                     ),
                     &mut runtime_registry,
@@ -912,6 +934,39 @@ mod tests {
                 .with_thread_cache_disabled()
                 .thread_cache_config
         );
+    }
+
+    #[test]
+    fn test_storage_durability_defaults_to_power() {
+        assert_eq!(Config::new().storage_durability(), Durability::Power);
+        let cfg = Config::new().with_storage_durability(Durability::Crash);
+        assert_eq!(cfg.storage_durability(), Durability::Crash);
+    }
+
+    #[test]
+    fn test_crash_durability_survives_restart() {
+        use crate::{Blob as _, Storage as _};
+
+        // Without flushing, a synced write still reaches the operating system and is read back by
+        // the next runtime on the same directory.
+        let cfg = Config::new().with_storage_durability(Durability::Crash);
+        let dir = cfg.storage_directory().clone();
+        Runner::new(cfg).start(|context| async move {
+            let (blob, _) = context.open("test", b"blob").await.unwrap();
+            blob.write_at(0, vec![1u8, 2, 3, 4]).await.unwrap();
+            blob.sync().await.unwrap();
+        });
+        let reopened = Runner::new(
+            Config::new()
+                .with_storage_directory(dir.clone())
+                .with_storage_durability(Durability::Crash),
+        )
+        .start(|context| async move {
+            let (blob, len) = context.open("test", b"blob").await.unwrap();
+            (len, blob.read_at(0, 4).await.unwrap().coalesce().as_ref().to_vec())
+        });
+        assert_eq!(reopened, (4, vec![1u8, 2, 3, 4]));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(windows)]

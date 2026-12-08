@@ -585,6 +585,29 @@ stability_scope!(BETA {
         fn peek(&self, max_len: usize) -> &[u8];
     }
 
+    /// The failure a storage sync protects against.
+    ///
+    /// Durability decides what [`Blob::sync`], [`Blob::start_sync`],
+    /// [`Blob::write_at_sync`], and the directory updates that create or remove blobs
+    /// survive once they return. It never changes what a read returns while the machine
+    /// stays up.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum Durability {
+        /// Survive a crash of the process.
+        ///
+        /// Completed writes reach the operating system before a sync returns, but nothing
+        /// is flushed to the device. Data that was synced survives the process exiting or
+        /// crashing; an operating-system crash or power loss may roll back any write, with no
+        /// bound on how much.
+        Crash,
+        /// Survive an operating-system crash or power loss.
+        ///
+        /// Syncs flush file data and directory entries to the device (`fsync(2)`, or
+        /// `F_FULLFSYNC` on Apple platforms, which also flushes the drive's write cache).
+        #[default]
+        Power,
+    }
+
     /// Interface to interact with storage.
     ///
     /// To support storage implementations that enable concurrent reads and
@@ -595,9 +618,10 @@ stability_scope!(BETA {
     /// # Durability
     ///
     /// Runtimes must ensure that any data readable when user code starts
-    /// executing is crash-durable. Storage structures may rely on this during
-    /// recovery: data read at initialization can be assumed to survive a
-    /// subsequent crash without an explicit [`Blob::sync`].
+    /// executing is as durable as a [`Blob::sync`] under the runtime's
+    /// [`Durability`]. Storage structures may rely on this during recovery:
+    /// data read at initialization can be assumed to survive a subsequent
+    /// crash of that kind without an explicit [`Blob::sync`].
     ///
     /// # Partition Names
     ///

@@ -15,7 +15,13 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     ///
     /// Assumes storage lives on a single filesystem; on Linux reliable error detection needs kernel
     /// >= 5.8. A missing `dir` is treated as success.
-    pub(crate) fn sync(dir: &std::path::Path) -> std::io::Result<()> {
+    ///
+    /// Under [crate::Durability::Crash] there is nothing to do: data a prior process wrote is
+    /// already in the page cache, which is all a process crash needs.
+    pub(crate) fn sync(durability: crate::Durability, dir: &std::path::Path) -> std::io::Result<()> {
+        if durability == crate::Durability::Crash {
+            return Ok(());
+        }
         cfg_if::cfg_if! {
             if #[cfg(target_os = "linux")] {
                 use std::os::fd::AsRawFd;

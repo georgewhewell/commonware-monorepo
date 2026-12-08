@@ -22,7 +22,7 @@
 
 use super::Header;
 use crate::{
-    Buf, BufferPool, Error, Handle, IoBufs, IoBufsMut,
+    Buf, BufferPool, Durability, Error, Handle, IoBufs, IoBufsMut,
     iouring::{self},
     telemetry::metrics::Register,
     utils,
@@ -40,7 +40,11 @@ use std::{
 
 /// Syncs a directory to ensure directory entry changes are durable.
 /// On Unix, directory metadata (file creation/deletion) must be explicitly fsynced.
-fn sync_dir(path: &Path) -> Result<(), Error> {
+/// Entries already survive a process crash, so [Durability::Crash] skips it.
+fn sync_dir(durability: Durability, path: &Path) -> Result<(), Error> {
+    if durability == Durability::Crash {
+        return Ok(());
+    }
     let dir = File::open(path).map_err(|e| {
         Error::BlobOpenFailed(
             path.to_string_lossy().to_string(),
@@ -66,6 +70,8 @@ pub struct Config {
     pub iouring_config: iouring::Config,
     /// Stack size for the dedicated io_uring worker thread.
     pub thread_stack_size: usize,
+    /// What a completed sync survives.
+    pub durability: Durability,
 }
 
 #[derive(Clone)]
@@ -74,6 +80,7 @@ pub struct Storage {
     storage_directory: PathBuf,
     io_handle: iouring::Handle,
     pool: BufferPool,
+    durability: Durability,
 }
 
 impl Storage {
@@ -83,6 +90,7 @@ impl Storage {
             storage_directory,
             mut iouring_config,
             thread_stack_size,
+            durability,
         } = cfg;
 
         // Optimize performance by hinting the kernel that a single task will
@@ -98,6 +106,7 @@ impl Storage {
             storage_directory,
             io_handle,
             pool,
+            durability,
         };
 
         utils::thread::spawn(thread_stack_size, move || iouring_loop.run());
@@ -145,12 +154,13 @@ impl crate::Storage for Storage {
 
         // For a new file, durably persist it and its directory entries before writing
         // any header byte.
-        if raw_len == 0 {
+        let durability = self.durability;
+        if raw_len == 0 && durability == Durability::Power {
             file.sync_all()
                 .map_err(|e| Error::BlobSyncFailed(partition.into(), hex(name), e.into()))?;
-            sync_dir(parent)?;
+            sync_dir(durability, parent)?;
             if !parent_existed {
-                sync_dir(&self.storage_directory)?;
+                sync_dir(durability, &self.storage_directory)?;
             }
         }
 
@@ -168,8 +178,10 @@ impl crate::Storage for Storage {
                 .map_err(|_| Error::WriteFailed)?;
             file.write_all(&header.encode())
                 .map_err(|_| Error::WriteFailed)?;
-            file.sync_all()
-                .map_err(|e| Error::BlobSyncFailed(partition.into(), hex(name), e.into()))?;
+            if durability == Durability::Power {
+                file.sync_all()
+                    .map_err(|e| Error::BlobSyncFailed(partition.into(), hex(name), e.into()))?;
+            }
 
             (blob_version, 0)
         } else {
@@ -189,6 +201,7 @@ impl crate::Storage for Storage {
             file,
             self.io_handle.clone(),
             self.pool.clone(),
+            durability,
         );
         Ok((blob, logical_len, blob_version))
     }
@@ -206,12 +219,12 @@ impl crate::Storage for Storage {
                 .map_err(|_| Error::BlobMissing(partition.into(), hex(name)))?;
 
             // Sync the partition directory to ensure the removal is durable.
-            sync_dir(&path)?;
+            sync_dir(self.durability, &path)?;
         } else {
             fs::remove_dir_all(&path).map_err(|_| Error::PartitionMissing(partition.into()))?;
 
             // Sync the storage directory to ensure the removal is durable.
-            sync_dir(&self.storage_directory)?;
+            sync_dir(self.durability, &self.storage_directory)?;
         }
         Ok(())
     }
@@ -264,6 +277,8 @@ pub struct Blob {
     io_handle: iouring::Handle,
     /// Buffer pool for read allocations
     pool: BufferPool,
+    /// What a completed sync survives
+    durability: Durability,
 }
 
 impl Clone for Blob {
@@ -274,6 +289,7 @@ impl Clone for Blob {
             file: self.file.clone(),
             io_handle: self.io_handle.clone(),
             pool: self.pool.clone(),
+            durability: self.durability,
         }
     }
 }
@@ -286,6 +302,7 @@ impl Blob {
         file: File,
         io_handle: iouring::Handle,
         pool: BufferPool,
+        durability: Durability,
     ) -> Self {
         Self {
             partition,
@@ -293,6 +310,7 @@ impl Blob {
             file: Arc::new(file),
             io_handle,
             pool,
+            durability,
         }
     }
 }
@@ -375,6 +393,10 @@ impl crate::Blob for Blob {
             return Ok(());
         }
 
+        // A completed write is in the page cache, which outlives the process.
+        if self.durability == Durability::Crash {
+            return self.io_handle.write_at(self.file.clone(), offset, bufs).await;
+        }
         self.io_handle
             .write_at_sync(self.file.clone(), offset, bufs)
             .await
@@ -395,6 +417,10 @@ impl crate::Blob for Blob {
     }
 
     async fn sync(&self) -> Result<(), Error> {
+        // Every write completes before it returns, so it is already in the page cache.
+        if self.durability == Durability::Crash {
+            return Ok(());
+        }
         self.io_handle
             .sync(self.file.clone())
             .await
@@ -405,6 +431,9 @@ impl crate::Blob for Blob {
     }
 
     async fn start_sync(&self) -> Handle<()> {
+        if self.durability == Durability::Crash {
+            return Handle::ready(Ok(()));
+        }
         let partition = self.partition.clone();
         let name = self.name.clone();
         let receiver = self.io_handle.start_sync(self.file.clone()).await;
@@ -444,6 +473,11 @@ mod tests {
 
     /// Build a fresh storage instance rooted in a unique temporary directory.
     fn create_test_storage() -> (Storage, PathBuf) {
+        create_test_storage_with(Durability::Power)
+    }
+
+    /// Build a fresh storage instance with `durability`.
+    fn create_test_storage_with(durability: Durability) -> (Storage, PathBuf) {
         let storage_directory = env::temp_dir().join(format!(
             "commonware_iouring_storage_{}_{}",
             std::process::id(),
@@ -458,6 +492,7 @@ mod tests {
                 storage_directory: storage_directory.clone(),
                 iouring_config: Default::default(),
                 thread_stack_size: thread::DEFAULT_STACK_SIZE,
+                durability,
             },
             &mut registry.sub_registry("storage"),
             pool,
@@ -481,6 +516,14 @@ mod tests {
     async fn test_iouring_storage() {
         // Verify the io_uring storage backend satisfies the shared storage trait suite.
         let (storage, storage_directory) = create_test_storage();
+        run_storage_tests(storage).await;
+        let _ = std::fs::remove_dir_all(storage_directory);
+    }
+
+    #[tokio::test]
+    async fn test_iouring_storage_crash_durability() {
+        // Skipping every flush leaves the storage trait suite's behaviour unchanged.
+        let (storage, storage_directory) = create_test_storage_with(Durability::Crash);
         run_storage_tests(storage).await;
         let _ = std::fs::remove_dir_all(storage_directory);
     }
@@ -851,6 +894,7 @@ mod tests {
                 storage_directory: storage_root.clone(),
                 iouring_config: Default::default(),
                 thread_stack_size: utils::thread::DEFAULT_STACK_SIZE,
+                durability: Durability::Power,
             },
             &mut registry.sub_registry("storage"),
             pool,
@@ -886,6 +930,7 @@ mod tests {
                 storage_directory: storage_directory.clone(),
                 iouring_config: Default::default(),
                 thread_stack_size: utils::thread::DEFAULT_STACK_SIZE,
+                durability: Durability::Power,
             },
             &mut registry.sub_registry("storage"),
             pool,
@@ -950,7 +995,14 @@ mod tests {
         );
         drop(io_loop);
 
-        let blob = Blob::new("partition".into(), b"blob", file, submitter, pool);
+        let blob = Blob::new(
+            "partition".into(),
+            b"blob",
+            file,
+            submitter,
+            pool,
+            Durability::Power,
+        );
 
         // Read and write should fail through their wrapper-specific error enums
         // when the submission channel has already been disconnected.
@@ -975,7 +1027,7 @@ mod tests {
         let storage_directory = create_test_directory();
         let missing = storage_directory.join("missing");
 
-        let err = sync_dir(&missing).expect_err("missing directory should fail");
+        let err = sync_dir(Durability::Power, &missing).expect_err("missing directory should fail");
         assert!(err.to_string().starts_with(&format!(
             "blob open failed: {}/directory error:",
             missing.to_string_lossy()
@@ -1002,7 +1054,14 @@ mod tests {
         );
         drop(io_loop);
 
-        let blob = Blob::new("partition".into(), b"blob", file, submitter, pool);
+        let blob = Blob::new(
+            "partition".into(),
+            b"blob",
+            file,
+            submitter,
+            pool,
+            Durability::Power,
+        );
         // Sync should fail through the blob-specific wrapper before any kernel work is attempted.
         let err = blob
             .sync()
@@ -1034,7 +1093,14 @@ mod tests {
         );
         drop(io_loop);
 
-        let blob = Blob::new("partition".into(), b"blob", file, submitter, pool);
+        let blob = Blob::new(
+            "partition".into(),
+            b"blob",
+            file,
+            submitter,
+            pool,
+            Durability::Power,
+        );
         let err = blob
             .start_sync()
             .await
@@ -1070,7 +1136,14 @@ mod tests {
         );
         drop(io_loop);
 
-        let blob = Blob::new("partition".into(), b"blob", file, submitter, pool);
+        let blob = Blob::new(
+            "partition".into(),
+            b"blob",
+            file,
+            submitter,
+            pool,
+            Durability::Power,
+        );
         let err = blob
             .resize(0)
             .await
@@ -1101,7 +1174,14 @@ mod tests {
         );
         let handle = std::thread::spawn(move || io_loop.run());
 
-        let blob = Blob::new("partition".into(), b"blob", file, submitter.clone(), pool);
+        let blob = Blob::new(
+            "partition".into(),
+            b"blob",
+            file,
+            submitter.clone(),
+            pool,
+            Durability::Power,
+        );
         // The request should reach the kernel and come back as a wrapped sync failure.
         let err = blob
             .sync()

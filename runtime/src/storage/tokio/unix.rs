@@ -1,5 +1,5 @@
 use super::Header;
-use crate::{Buf, BufferPool, Error, Handle, IoBufs, IoBufsMut};
+use crate::{Buf, BufferPool, Durability, Error, Handle, IoBufs, IoBufsMut};
 use cfg_if::cfg_if;
 use commonware_formatting::hex;
 use commonware_utils::channel::oneshot;
@@ -21,19 +21,37 @@ pub struct Blob {
     name: Vec<u8>,
     file: Arc<File>,
     pool: BufferPool,
+    durability: Durability,
 }
 
 impl Blob {
-    pub fn new(partition: String, name: &[u8], file: File, pool: BufferPool) -> Self {
+    pub fn new(
+        partition: String,
+        name: &[u8],
+        file: File,
+        pool: BufferPool,
+        durability: Durability,
+    ) -> Self {
         Self {
             partition,
             name: name.into(),
             file: Arc::new(file),
             pool,
+            durability,
         }
     }
 
-    fn sync_inner(file: &File, partition: &str, name: &[u8]) -> Result<(), Error> {
+    /// Writes reach the operating system before they return, so only [Durability::Power] has
+    /// anything left to do.
+    fn sync_inner(
+        durability: Durability,
+        file: &File,
+        partition: &str,
+        name: &[u8],
+    ) -> Result<(), Error> {
+        if durability == Durability::Crash {
+            return Ok(());
+        }
         file.sync_all()
             .map_err(|e| Error::BlobSyncFailed(partition.to_string(), hex(name), e.into()))
     }
@@ -172,6 +190,12 @@ impl crate::Blob for Blob {
         if !bufs.has_remaining() {
             return Ok(());
         }
+        let durability = self.durability;
+        if durability == Durability::Crash {
+            return task::spawn_blocking(move || Self::write_vectored_at(&file, offset, bufs, None))
+                .await
+                .map_err(|_| Error::WriteFailed)?;
+        }
 
         cfg_if! {
             if #[cfg(target_os = "linux")] {
@@ -185,7 +209,7 @@ impl crate::Blob for Blob {
                 let name = self.name.clone();
                 task::spawn_blocking(move || {
                     Self::write_vectored_at(&file, offset, bufs, None)?;
-                    Self::sync_inner(&file, &partition, &name)
+                    Self::sync_inner(durability, &file, &partition, &name)
                 })
                 .await
                 .map_err(|_| Error::WriteFailed)?
@@ -212,7 +236,8 @@ impl crate::Blob for Blob {
         let file = self.file.clone();
         let partition = self.partition.clone();
         let name = self.name.clone();
-        task::spawn_blocking(move || Self::sync_inner(&file, &partition, &name))
+        let durability = self.durability;
+        task::spawn_blocking(move || Self::sync_inner(durability, &file, &partition, &name))
             .await
             .map_err(|e| {
                 let err: std::io::Error = e.into();
@@ -225,8 +250,9 @@ impl crate::Blob for Blob {
         let file = self.file.clone();
         let partition = self.partition.clone();
         let name = self.name.clone();
+        let durability = self.durability;
         task::spawn_blocking(move || {
-            let result = Self::sync_inner(&file, &partition, &name);
+            let result = Self::sync_inner(durability, &file, &partition, &name);
             let _ = tx.send(result);
         });
         Handle::from_receiver(rx)

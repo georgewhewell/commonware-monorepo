@@ -1,5 +1,5 @@
 use super::Header;
-use crate::{Buf, BufferPool, Error, Handle, IoBufs, IoBufsMut};
+use crate::{Buf, BufferPool, Durability, Error, Handle, IoBufs, IoBufsMut};
 use commonware_formatting::hex;
 use commonware_utils::channel::oneshot;
 use std::{io::SeekFrom, sync::Arc};
@@ -18,15 +18,23 @@ pub struct Blob {
     // we could remove this lock.
     file: Arc<Mutex<fs::File>>,
     pool: BufferPool,
+    durability: Durability,
 }
 
 impl Blob {
-    pub fn new(partition: String, name: &[u8], file: fs::File, pool: BufferPool) -> Self {
+    pub fn new(
+        partition: String,
+        name: &[u8],
+        file: fs::File,
+        pool: BufferPool,
+        durability: Durability,
+    ) -> Self {
         Self {
             partition,
             name: name.into(),
             file: Arc::new(Mutex::new(file)),
             pool,
+            durability,
         }
     }
 
@@ -53,10 +61,19 @@ impl Blob {
         }
     }
 
-    async fn sync_inner(file: &fs::File, partition: &str, name: &[u8]) -> Result<(), Error> {
-        file.sync_all()
-            .await
-            .map_err(|e| Error::BlobSyncFailed(partition.to_string(), hex(name), e.into()))
+    /// Tokio completes file writes in the background, so even [Durability::Crash] waits for
+    /// them to reach the operating system.
+    async fn sync_inner(
+        durability: Durability,
+        file: &mut fs::File,
+        partition: &str,
+        name: &[u8],
+    ) -> Result<(), Error> {
+        match durability {
+            Durability::Crash => file.flush().await,
+            Durability::Power => file.sync_all().await,
+        }
+        .map_err(|e| Error::BlobSyncFailed(partition.to_string(), hex(name), e.into()))
     }
 }
 
@@ -118,7 +135,7 @@ impl crate::Blob for Blob {
 
         let mut file = self.file.lock().await;
         Self::write_at_inner(&mut file, offset, &mut bufs).await?;
-        Self::sync_inner(&file, &self.partition, &self.name).await
+        Self::sync_inner(self.durability, &mut file, &self.partition, &self.name).await
     }
 
     async fn resize(&self, len: u64) -> Result<(), Error> {
@@ -133,8 +150,8 @@ impl crate::Blob for Blob {
     }
 
     async fn sync(&self) -> Result<(), Error> {
-        let file = self.file.lock().await;
-        Self::sync_inner(&file, &self.partition, &self.name).await
+        let mut file = self.file.lock().await;
+        Self::sync_inner(self.durability, &mut file, &self.partition, &self.name).await
     }
 
     async fn start_sync(&self) -> Handle<()> {
@@ -142,9 +159,10 @@ impl crate::Blob for Blob {
         let file = self.file.clone();
         let partition = self.partition.clone();
         let name = self.name.clone();
+        let durability = self.durability;
         tokio::spawn(async move {
-            let file = file.lock().await;
-            let result = Self::sync_inner(&file, &partition, &name).await;
+            let mut file = file.lock().await;
+            let result = Self::sync_inner(durability, &mut file, &partition, &name).await;
             let _ = tx.send(result);
         });
         Handle::from_receiver(rx)

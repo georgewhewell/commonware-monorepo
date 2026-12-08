@@ -1,5 +1,5 @@
 use super::Header;
-use crate::{BufferPool, Error};
+use crate::{BufferPool, Durability, Error};
 use commonware_codec::Encode;
 use commonware_formatting::{from_hex, hex};
 #[cfg(unix)]
@@ -18,9 +18,12 @@ mod unix;
 
 /// Syncs a directory to ensure directory entry changes are durable.
 /// On Unix, directory metadata (file creation/deletion) must be explicitly
-/// fsynced.
+/// fsynced. Entries already survive a process crash, so [Durability::Crash] skips it.
 #[cfg(unix)]
-async fn sync_dir(path: &Path) -> Result<(), Error> {
+async fn sync_dir(durability: Durability, path: &Path) -> Result<(), Error> {
+    if durability == Durability::Crash {
+        return Ok(());
+    }
     let dir = fs::File::open(path).await.map_err(|e| {
         Error::BlobOpenFailed(
             path.to_string_lossy().to_string(),
@@ -41,14 +44,23 @@ async fn sync_dir(path: &Path) -> Result<(), Error> {
 pub struct Config {
     pub storage_directory: PathBuf,
     pub maximum_buffer_size: usize,
+    pub durability: Durability,
 }
 
 impl Config {
+    /// A configuration with [Durability::Power].
     pub const fn new(storage_directory: PathBuf, maximum_buffer_size: usize) -> Self {
         Self {
             storage_directory,
             maximum_buffer_size,
+            durability: Durability::Power,
         }
+    }
+
+    /// Use `durability` for every sync this storage performs.
+    pub const fn with_durability(mut self, durability: Durability) -> Self {
+        self.durability = durability;
+        self
     }
 }
 
@@ -117,7 +129,8 @@ impl crate::Storage for Storage {
         let newly_created = len == 0;
 
         // Only sync if we created a new file
-        if newly_created {
+        let durability = self.cfg.durability;
+        if newly_created && durability == Durability::Power {
             // Sync the file to ensure it is durable
             file.sync_all()
                 .await
@@ -128,11 +141,11 @@ impl crate::Storage for Storage {
             #[cfg(unix)]
             {
                 // Sync the parent directory to ensure the directory entry is durable.
-                sync_dir(parent).await?;
+                sync_dir(durability, parent).await?;
 
                 // Sync storage directory if parent directory did not exist
                 if !parent_existed {
-                    sync_dir(&self.cfg.storage_directory).await?;
+                    sync_dir(durability, &self.cfg.storage_directory).await?;
                 }
             }
         }
@@ -154,9 +167,15 @@ impl crate::Storage for Storage {
             file.write_all(&header.encode())
                 .await
                 .map_err(|_| Error::WriteFailed)?;
-            file.sync_all()
-                .await
-                .map_err(|e| Error::BlobSyncFailed(partition.into(), hex(name), e.into()))?;
+            match durability {
+                // Tokio completes file writes in the background: flushing waits for the header
+                // to reach the operating system.
+                Durability::Crash => file.flush().await.map_err(|_| Error::WriteFailed)?,
+                Durability::Power => file
+                    .sync_all()
+                    .await
+                    .map_err(|e| Error::BlobSyncFailed(partition.into(), hex(name), e.into()))?,
+            }
             (blob_version, 0)
         } else {
             // Existing blob - read and validate header
@@ -174,7 +193,7 @@ impl crate::Storage for Storage {
 
             // Construct the blob
             Ok((
-                Self::Blob::new(partition.into(), name, file, self.pool.clone()),
+                Self::Blob::new(partition.into(), name, file, self.pool.clone(), durability),
                 logical_size,
                 blob_version,
             ))
@@ -183,7 +202,7 @@ impl crate::Storage for Storage {
         {
             // Construct the blob
             Ok((
-                Self::Blob::new(partition.into(), name, file, self.pool.clone()),
+                Self::Blob::new(partition.into(), name, file, self.pool.clone(), durability),
                 logical_size,
                 blob_version,
             ))
@@ -208,7 +227,7 @@ impl crate::Storage for Storage {
             // Windows doesn't have a notion of syncing a directory entry to ensure that it's
             // durably persisted. See https://github.com/commonwarexyz/monorepo/issues/2026.
             #[cfg(unix)]
-            sync_dir(&path).await?;
+            sync_dir(self.cfg.durability, &path).await?;
         } else {
             fs::remove_dir_all(&path)
                 .await
@@ -218,7 +237,7 @@ impl crate::Storage for Storage {
             // Windows doesn't have a notion of syncing a directory entry to ensure that it's
             // durably persisted. See https://github.com/commonwarexyz/monorepo/issues/2026.
             #[cfg(unix)]
-            sync_dir(&self.cfg.storage_directory).await?;
+            sync_dir(self.cfg.durability, &self.cfg.storage_directory).await?;
         }
         Ok(())
     }
@@ -283,6 +302,18 @@ mod tests {
         let storage_directory =
             env::temp_dir().join(format!("storage_tokio_{}", rng.random::<u64>()));
         let config = Config::new(storage_directory, 2 * 1024 * 1024);
+        let storage = Storage::new(config, test_pool());
+        run_storage_tests(storage).await;
+    }
+
+    #[tokio::test]
+    async fn test_storage_crash_durability() {
+        let storage_directory = env::temp_dir().join(format!(
+            "storage_tokio_crash_durability_{}",
+            random_suffix()
+        ));
+        let config = Config::new(storage_directory, 2 * 1024 * 1024)
+            .with_durability(Durability::Crash);
         let storage = Storage::new(config, test_pool());
         run_storage_tests(storage).await;
     }
@@ -416,10 +447,7 @@ mod tests {
         let storage_directory =
             env::temp_dir().join(format!("test_magic_mismatch_{}", random_suffix()));
         let storage = Storage::new(
-            Config {
-                storage_directory: storage_directory.clone(),
-                maximum_buffer_size: 1024 * 1024,
-            },
+            Config::new(storage_directory.clone(), 1024 * 1024),
             test_pool(),
         );
 
@@ -445,10 +473,7 @@ mod tests {
         let storage_directory =
             env::temp_dir().join(format!("test_partial_header_reset_{}", random_suffix()));
         let storage = Storage::new(
-            Config {
-                storage_directory: storage_directory.clone(),
-                maximum_buffer_size: 1024 * 1024,
-            },
+            Config::new(storage_directory.clone(), 1024 * 1024),
             test_pool(),
         );
         let partition_path = storage_directory.join("partition");
@@ -498,10 +523,7 @@ mod tests {
                 random_suffix()
             ));
             let storage = Storage::new(
-                Config {
-                    storage_directory: storage_directory.clone(),
-                    maximum_buffer_size: 1024 * 1024,
-                },
+                Config::new(storage_directory.clone(), 1024 * 1024),
                 test_pool(),
             );
 
