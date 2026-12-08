@@ -8,8 +8,8 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     ///
     /// Per-platform guarantee:
     /// - **Linux**: `syncfs(2)` makes all data on the storage filesystem crash-durable.
-    /// - **macOS/BSD**: best-effort `sync(2)`; it does not flush the drive cache, so it is **not**
-    ///   crash-durable.
+    /// - **macOS/BSD**: `fsync(2)` on every file and directory under `dir`, then on Apple platforms
+    ///   one `F_FULLFSYNC` to flush the drive cache. Only `dir` is flushed, never other filesystems.
     /// - **Windows**: best-effort whole-volume `FlushFileBuffers`; it needs admin and is skipped
     ///   otherwise, so it is **not** crash-durable.
     ///
@@ -44,11 +44,14 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
                 if !dir.try_exists()? {
                     return Ok(());
                 }
-                // SAFETY: `sync` takes no arguments and cannot fail.
-                unsafe { libc::sync() };
+                fsync_tree(dir)?;
+                // `fsync` on Apple platforms leaves data in the drive's write cache; one full
+                // flush covers every file written above.
+                #[cfg(target_vendor = "apple")]
+                std::fs::File::open(dir)?.sync_all()?;
                 tracing::debug!(
                     storage_directory = %dir.display(),
-                    "best-effort storage flush at startup (sync(); not a crash-durability guarantee)"
+                    "made storage directory durable at startup (fsync)"
                 );
                 Ok(())
             } else if #[cfg(windows)] {
@@ -97,6 +100,34 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
                 Ok(())
             }
         }
+    }
+
+    /// `fsync(2)` every regular file and directory under `dir`, children before their parent.
+    /// Symbolic links are not followed.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn fsync_tree(dir: &std::path::Path) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        fn fsync(path: &std::path::Path) -> std::io::Result<()> {
+            let file = std::fs::File::open(path)?;
+            // SAFETY: `file` owns a valid fd that lives across the call; `fsync` takes only that
+            // fd, performs no memory access, and returns -1 on error.
+            if unsafe { libc::fsync(file.as_raw_fd()) } == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                fsync_tree(&entry.path())?;
+            } else if file_type.is_file() {
+                fsync(&entry.path())?;
+            }
+        }
+        fsync(dir)
     }
 });
 
@@ -306,6 +337,26 @@ pub(crate) mod tests {
     use crate::{Blob, Buf, IoBuf, IoBufMut, IoBufs, IoBufsMut, Storage};
     use commonware_codec::{DecodeExt, Encode};
     use futures::FutureExt;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_startup_sync_flushes_a_storage_tree() {
+        // Nested partitions, blobs, and a dangling symbolic link all sync; a missing directory is
+        // treated as empty storage.
+        use rand_core::Rng as _;
+        let dir = std::env::temp_dir().join(format!(
+            "commonware_startup_sync_{}",
+            commonware_utils::sys_rng().next_u64()
+        ));
+        std::fs::create_dir_all(dir.join("partition/nested")).unwrap();
+        std::fs::write(dir.join("partition/blob"), b"data").unwrap();
+        std::fs::write(dir.join("partition/nested/blob"), b"data").unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), dir.join("partition/link")).unwrap();
+
+        super::sync(crate::Durability::Power, &dir).unwrap();
+        super::sync(crate::Durability::Power, &dir.join("missing")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn test_header_fields() {
