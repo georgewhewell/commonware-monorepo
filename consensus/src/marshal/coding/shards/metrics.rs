@@ -49,11 +49,11 @@ impl<P: PublicKey> ShardMetrics<P> {
         let shards_received =
             context.family("shards_received", "Number of shards received per peer");
         let blocks_reconstructed_total = context.counter(
-            "blocks_reconstructed_total",
+            "blocks_reconstructed",
             "Total number of blocks successfully reconstructed",
         );
         let reconstruction_failures_total = context.counter(
-            "reconstruction_failures_total",
+            "reconstruction_failures",
             "Total number of block reconstruction failures",
         );
 

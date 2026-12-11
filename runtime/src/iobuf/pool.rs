@@ -670,12 +670,12 @@ impl PoolMetrics {
                 raw::Family::default(),
             ),
             exhausted_total: registry.register(
-                "buffer_pool_exhausted_total",
+                "buffer_pool_exhausted",
                 "Total number of failed allocations due to pool exhaustion",
                 raw::Family::default(),
             ),
             oversized_total: registry.register(
-                "buffer_pool_oversized_total",
+                "buffer_pool_oversized",
                 "Total number of allocation requests exceeding max buffer size",
                 raw::Counter::default(),
             ),
@@ -2428,7 +2428,7 @@ mod tests {
         );
         assert!(
             encoded.contains(&format!(
-                "buffer_pool_exhausted_total_total{{size_class=\"{}\"}} 1",
+                "buffer_pool_exhausted_total{{size_class=\"{}\"}} 1",
                 page * 8
             )),
             "metrics output: {encoded}"
@@ -2438,7 +2438,7 @@ mod tests {
             "metrics output: {encoded}"
         );
         assert!(
-            encoded.contains("buffer_pool_oversized_total_total 1"),
+            encoded.contains("buffer_pool_oversized_total 1"),
             "metrics output: {encoded}"
         );
     }
